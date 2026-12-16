@@ -1,0 +1,71 @@
+name: Widget feed (hourly)
+
+on:
+  schedule:
+    - cron: '7 * * * *'      # every hour (GitHub can start it a few minutes late)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write             # lets the run delete its own old price-history caches
+
+concurrency:
+  group: feed
+  cancel-in-progress: false
+
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore price history
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: feed-${{ github.run_id }}
+          restore-keys: feed-
+
+      - name: Build the widget feed
+        run: python feed.py
+
+      - name: Save price history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: feed-${{ github.run_id }}
+
+      - name: Publish feed/widget.json to the "data" branch
+        run: |
+          mkdir -p /tmp/pub && cp feed/widget.json /tmp/pub/widget.json
+          cd /tmp/pub
+          git init -q -b data
+          git config user.name "feed-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A && git commit -q -m "Feed $(date -u +%F-%H%M)"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+
+      - name: Monthly keep-alive (GitHub pauses schedules in repos with no activity for 60 days)
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%d%H)" = "0100" ]; then
+            git config user.name "feed-bot"
+            git config user.email "actions@users.noreply.github.com"
+            git commit -q --allow-empty -m "Keep-alive $(date -u +%F)" && git push -q
+          fi
+
+      - name: Delete older price-history caches (keeps only the newest one)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh cache list --repo "${{ github.repository }}" --limit 100 --json id,key,createdAt \
+                     --jq '[.[] | select(.key | startswith("feed-"))] | sort_by(.createdAt) | reverse | .[1:][].id'); do
+            gh cache delete "$id" --repo "${{ github.repository }}" || true
+          done
